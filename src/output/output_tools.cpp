@@ -117,6 +117,10 @@ std::string GetDefaultOutput() {
 
 void change_output(int output) {
     GFX_Stop();
+#if defined(USE_TTF) && defined(C_SDL2)
+    void TTF_SuspendWindowSize(void);
+    TTF_SuspendWindowSize();
+#endif
     Section * sec = control->GetSection("sdl");
     Section_prop * section=static_cast<Section_prop *>(sec);
     sdl.overscan_width=(unsigned int)section->Get_int("overscan");

@@ -140,6 +140,7 @@ extern bool pcibus_enable;
 extern bool enable_fpu;
 extern bool finish_prepare;
 extern bool is_ttfswitched_on;
+bool TTF_using(void);
 
 /* vga_pc98_cg.cpp */
 extern bool pc98_cg_kanji_dot_access_mode;
@@ -4092,7 +4093,7 @@ static Bitu INT18_PC98_Handler(void) {
 #if defined(USE_TTF)
     if(!finish_prepare){
         conf_output= static_cast<Section_prop*>(control->GetSection("sdl"))->Get_string("output");
-        if(conf_output == "ttf") { // BIOS screen does not like TTF mode, switch it on later
+        if(conf_output == "ttf" && IS_PC98_ARCH) { // PC-98 BIOS screen does not like TTF mode, switch it on later
             toOutput("ttf");
             ttf_switch_off(true);
             is_ttfswitched_on = true;
@@ -11322,6 +11323,12 @@ private:
 
 	textsplash = true;
 
+        /* TTF output can only show text, so it gets the text-mode splash screen */
+        bool textonly = false;
+#if defined(USE_TTF)
+        textonly = TTF_using();
+#endif
+
         char logostr[8][34];
         strcpy(logostr[0], "+---------------------+");
         strcpy(logostr[1], "|     Welcome  To     |");
@@ -11343,7 +11350,7 @@ startfunction:
 
         if (cpu.pmode) E_Exit("BIOS error: STARTUP function called while in protected/vm86 mode");
 
-        if (IS_VGA_ARCH) {
+        if (IS_VGA_ARCH && !textonly) {
             reg_eax = 18;       // 640x480 16-color
             CALLBACK_RunRealInt(0x10);
 
@@ -11409,6 +11416,7 @@ startfunction:
 
         BIOS_Int10RightJustifiedPrint(x,y,msg);
 
+        if (!(textonly && machine != MCH_PC98)) /* TTF cannot show a bitmap logo, use the text one */
         {
             png_bytep rows[1];
             unsigned char *row = NULL;/*png_width*/
@@ -11784,7 +11792,7 @@ startfunction:
             int x,y;
 
             x = 0; /* use it here as index to tmp[] */
-            if (IS_VGA_ARCH) /* VGA 640x480 has 30 lines (480/16) not 25 */
+            if (IS_VGA_ARCH && !textonly) /* VGA 640x480 has 30 lines (480/16) not 25 */
                 max_h = 30;
             else
                 max_h = 25;

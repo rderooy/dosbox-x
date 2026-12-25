@@ -137,9 +137,127 @@ void GFX_SetResizeable(bool enable);
 SDL_Window * GFX_SetSDLSurfaceWindow(uint16_t width, uint16_t height);
 #endif
 
+#if defined(C_SDL2)
+int GFX_GetCurrentDisplay(void);
+
+static bool TTF_WindowMaximized(void) {
+    return sdl.window && !ttf.fullScrn && (SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_MAXIMIZED);
+}
+
+void GFX_SelectFontByPoints(int ptsize);
+
+static int TTF_MenuHeight(void) {
+#if DOSBOXMENU_TYPE == DOSBOXMENU_SDLDRAW
+    if (mainMenu.isVisible()) return mainMenu.menuBox.h;
+#endif
+    return 0;
+}
+
+/* The window has a size chosen by the user (by dragging its border) or by the window
+ * manager (maximized), and the font has to follow it. */
+static bool user_sized = false;
+static int user_w = 0, user_h = 0;  /* last size which was not maximized */
+static bool restore_user_size = false; /* set while in full screen */
+static bool handling_resize = false; /* set while reacting to a size change */
+
+/* Scaling the text to a dragged window is limited to Wayland. Elsewhere a dragged window
+ * keeps the font size, unless the text no longer fits. */
+static bool TTF_ScaleOnDrag(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver && !strcmp(driver, "wayland");
+}
+
+static bool TTF_KeepWindowSize(void) {
+    return sdl.window && !ttf.fullScrn && (handling_resize || user_sized || TTF_WindowMaximized());
+}
+
+/* Select the largest font which fits into the window */
+static void TTF_SelectFittingFont(int w, int h) {
+    h -= TTF_MenuHeight();
+
+    int low = MIN_PTSIZE, high = max(h, MIN_PTSIZE); /* binary search */
+    while (low < high) {
+        const int mid = (low + high + 1) / 2;
+        GFX_SelectFontByPoints(mid);
+        if ((int)(ttf.cols*ttf.width) <= w && (int)(ttf.lins*ttf.height) <= h) low = mid;
+        else high = mid - 1;
+    }
+    if (ttf.DOSBox && low > MIN_PTSIZE) low &= ~1;
+    GFX_SelectFontByPoints(low);
+}
+
+/* Do not let the user make the window smaller than the text at the smallest font size */
+static void TTF_SetMinimumWindowSize(void) {
+    static int cols = 0, lins = 0, menuh = 0, width = 0, height = 0;
+    if (!sdl.window) return;
+    if (cols != (int)ttf.cols || lins != (int)ttf.lins || menuh != TTF_MenuHeight()) {
+        const int pointsize = ttf.pointsize;
+        GFX_SelectFontByPoints(MIN_PTSIZE);
+        cols = ttf.cols;
+        lins = ttf.lins;
+        menuh = TTF_MenuHeight();
+        width = cols*ttf.width;
+        height = lins*ttf.height + menuh;
+        GFX_SelectFontByPoints(pointsize);
+    }
+    /* SDL applies the window size again when setting this, which would interfere with a
+     * drag in progress, so only call it when there is a change */
+    int min_w = 0, min_h = 0;
+    SDL_GetWindowMinimumSize(sdl.window, &min_w, &min_h);
+    if (min_w != width || min_h != height) SDL_SetWindowMinimumSize(sdl.window, width, height);
+}
+
+/* Called when the window size changed. SDL invalidates the window surface on every size
+ * change, so the screen always has to be set up and drawn again. */
+void TTF_FitToWindow(void) {
+    if (!ttf.inUse || ttf.fullScrn || !sdl.window) return;
+    if (SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_FULLSCREEN) return;
+
+    int w, h;
+    SDL_GetWindowSize(sdl.window, &w, &h);
+    const bool text_size = w == (int)(ttf.cols*ttf.width) && h == (int)(ttf.lins*ttf.height) + TTF_MenuHeight();
+    if (TTF_WindowMaximized() || !text_size) {
+        user_sized = true;
+        if (TTF_ScaleOnDrag() && !TTF_WindowMaximized()) {
+            user_w = w;
+            user_h = h;
+        }
+    }
+    handling_resize = true; /* do not change the window size from here */
+    resetFontSize();
+    handling_resize = false;
+}
+
+/* Called before the output is set up again, for example when switching to a graphics mode
+ * or changing the number of text lines. Remember the dragged size for the next TTF window. */
+void TTF_SuspendWindowSize(void) {
+    if (user_sized && user_w > 0) restore_user_size = true;
+    user_sized = false;
+    if (sdl.window) SDL_SetWindowMinimumSize(sdl.window, 1, 1);
+}
+
+/* The window goes back to the size of the text (font size change) */
+void TTF_ForgetWindowSize(void) {
+    user_sized = restore_user_size = false;
+    user_w = user_h = 0;
+    if (sdl.window) SDL_SetWindowMinimumSize(sdl.window, 1, 1);
+}
+#endif
+
 Bitu OUTPUT_TTF_SetSize() {
     bool text=CurMode&&(CurMode->type==0||CurMode->type==2||CurMode->type==M_TEXT||IS_PC98_ARCH);
     if (text) {
+#if defined(C_SDL2)
+        if (restore_user_size && !ttf.fullScrn)
+            TTF_SelectFittingFont(user_w, user_h);
+        else if (!ttf.fullScrn && sdl.window && (user_sized || TTF_WindowMaximized())) {
+            int w, h;
+            SDL_GetWindowSize(sdl.window, &w, &h);
+            if (TTF_ScaleOnDrag() || TTF_WindowMaximized() ||
+                (int)(ttf.cols*ttf.width) > w || (int)(ttf.lins*ttf.height) > h - TTF_MenuHeight())
+                TTF_SelectFittingFont(w, h);
+        }
+#endif
         sdl.clip.x = sdl.clip.y = 0;
         sdl.draw.width = sdl.clip.w = ttf.cols*ttf.width;
         sdl.draw.height = sdl.clip.h = ttf.lins*ttf.height;
@@ -156,23 +274,25 @@ Bitu OUTPUT_TTF_SetSize() {
     } else
         ttf.inUse = false;
 #if defined(C_SDL2)
+    const bool restore = restore_user_size && !ttf.fullScrn && ttf.inUse;
+    const bool keep_window = !restore && TTF_KeepWindowSize();
+    const int display = GFX_GetCurrentDisplay();
+    if ((keep_window || restore) && ttf.inUse) { /* center the text in the window */
+        int w = user_w, h = user_h;
+        if (keep_window) SDL_GetWindowSize(sdl.window, &w, &h);
+        const int menuh = TTF_MenuHeight();
+        sdl.clip.x = max(0, (w - (int)sdl.draw.width) / 2);
+        sdl.clip.y = menuh + max(0, (h - menuh - (int)sdl.draw.height) / 2);
+        ttf.offX = sdl.clip.x;
+        ttf.offY = sdl.clip.y;
+    }
     int bx = 0, by = 0;
-    if (sdl.displayNumber>0) {
-        int displays = SDL_GetNumVideoDisplays();
+    if (display>0) {
         SDL_Rect bound;
-        for( int i = 1; i <= displays; i++ ) {
-            bound = SDL_Rect();
-            SDL_GetDisplayBounds(i-1, &bound);
-            if (i == sdl.displayNumber) {
-                bx = bound.x;
-                by = bound.y;
-                break;
-            }
-        }
         SDL_DisplayMode dm;
-        if (SDL_GetDesktopDisplayMode(sdl.displayNumber?sdl.displayNumber-1:0,&dm) == 0) {
-            bx += (dm.w - sdl.draw.width - sdl.clip.x)/2;
-            by += (dm.h - sdl.draw.height - sdl.clip.y)/2;
+        if (SDL_GetDisplayBounds(display, &bound) == 0 && SDL_GetDesktopDisplayMode(display,&dm) == 0) {
+            bx = bound.x + (dm.w - sdl.draw.width - sdl.clip.x)/2;
+            by = bound.y + (dm.h - sdl.draw.height - sdl.clip.y)/2;
         }
     }
 #endif
@@ -180,11 +300,14 @@ Bitu OUTPUT_TTF_SetSize() {
         unsigned int maxWidth, maxHeight;
         GetMaxWidthHeight(&maxWidth, &maxHeight);
 #if defined(C_SDL2)
+        if (user_sized && user_w > 0) restore_user_size = true;
+        user_sized = false;
+        if (sdl.window) SDL_SetWindowMinimumSize(sdl.window, 1, 1);
         GFX_SetResizeable(false);
         sdl.window = GFX_SetSDLSurfaceWindow(maxWidth, maxHeight);
         sdl.surface = sdl.window?SDL_GetWindowSurface(sdl.window):NULL;
         if (posx != -2 || posy != -2) {
-            if (sdl.displayNumber==0) SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+            if (display==0) SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED_DISPLAY(0), SDL_WINDOWPOS_CENTERED_DISPLAY(0));
             else SDL_SetWindowPosition(sdl.window, bx, by);
         }
 #else
@@ -210,14 +333,38 @@ Bitu OUTPUT_TTF_SetSize() {
         }
 #endif
 #endif
+#if defined(C_SDL2)
+    } else if (keep_window) {
+        /* leave the window size and position to the user and the window manager */
+        /* the menu bar may have appeared since the minimum size was set */
+        if (text && !TTF_WindowMaximized()) TTF_SetMinimumWindowSize();
+        if (SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_FULLSCREEN)
+            SDL_SetWindowFullscreen(sdl.window, 0);
+        /* coming back from full screen, the window has to be resizable again */
+        GFX_SetResizeable(true);
+        SDL_SetWindowResizable(sdl.window, SDL_TRUE);
+        sdl.surface = SDL_GetWindowSurface(sdl.window);
+        if (sdl.surface) {
+            SDL_FillRect(sdl.surface, NULL, 0);
+            SDL_UpdateWindowSurface(sdl.window);
+        }
+#endif
     } else {
 #if defined(C_SDL2)
-        GFX_SetResizeable(false);
-        sdl.window = GFX_SetSDLSurfaceWindow(sdl.draw.width + sdl.clip.x, sdl.draw.height + sdl.clip.y);
+        GFX_SetResizeable(true);
+        if (restore) {
+            restore_user_size = false;
+            user_sized = true;
+            sdl.window = GFX_SetSDLSurfaceWindow(user_w, user_h);
+        } else
+            sdl.window = GFX_SetSDLSurfaceWindow(sdl.draw.width + sdl.clip.x, sdl.draw.height + sdl.clip.y);
+        /* SDL ignores this while the window is still full screen, so ask again */
+        if (sdl.window) SDL_SetWindowResizable(sdl.window, SDL_TRUE);
+        if (text) TTF_SetMinimumWindowSize();
         sdl.surface = sdl.window?SDL_GetWindowSurface(sdl.window):NULL;
-        if (/* firstsize && */ (posx < 0 || posy < 0) && !(posx == -2 && posy == -2) && text) {
+        if (/* firstsize && */ (posx < 0 || posy < 0) && !(posx == -2 && posy == -2) && text && !restore) {
             firstsize=false;
-            if (sdl.displayNumber==0) SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+            if (display==0) SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED_DISPLAY(0), SDL_WINDOWPOS_CENTERED_DISPLAY(0));
             else SDL_SetWindowPosition(sdl.window, bx, by);
         }
 #else
@@ -1316,6 +1463,9 @@ void resetFontSize() {
 void decreaseFontSize() {
 	int dec=ttf.DOSBox ? 2 : 1;
 	if (ttf.inUse && ttf.pointsize >= MIN_PTSIZE + dec) {
+#if defined(C_SDL2)
+		TTF_ForgetWindowSize();
+#endif
 		GFX_SelectFontByPoints(ttf.pointsize - dec);
 #if DOSBOXMENU_TYPE == DOSBOXMENU_HMENU
 		if (!ttf.fullScrn && menu_gui && menu.toggle && menuwidth_atleast(ttf.cols*ttf.width+ttf.offX*2+GetSystemMetrics(SM_CXBORDER)*2)>0) GFX_SelectFontByPoints(ttf.pointsize + dec);
@@ -1340,6 +1490,9 @@ void increaseFontSize() {
 			maxWidth -= GetSystemMetrics(SM_CXBORDER)*2;
 			maxHeight -= GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYBORDER)*2;
 		}
+#endif
+#if defined(C_SDL2)
+		TTF_ForgetWindowSize();
 #endif
 		GFX_SelectFontByPoints(ttf.pointsize + inc);
 		if (ttf.cols*ttf.width <= maxWidth && ttf.lins*ttf.height <= maxHeight) {		// if it fits on screen

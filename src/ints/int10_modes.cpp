@@ -2595,12 +2595,15 @@ dac_text16:
         if(ttf.inUse)
             ttf_reset();
         else {
-            if(!finish_prepare && conf_output == "ttf") { // Workaround for blank BIOS screen in TTF mode
-                toOutput("surface");
-                toOutput("ttf");
-            }
             if(finish_prepare) ttf_switch_on(true); // M_TEXT modes can switch to TTF mode is initialization is completed
-            else ttf_switch_off(true); // Workaround for blank BIOS screen in TTF mode
+            else if(conf_output == "ttf") {
+                if(IS_PC98_ARCH) { // Workaround for blank BIOS screen in TTF mode
+                    toOutput("surface");
+                    toOutput("ttf");
+                    ttf_switch_off(true);
+                } else
+                    toOutput("ttf"); // stay in TTF mode, so the window does not change during startup
+            }
         }
 #endif
     }

@@ -386,6 +386,9 @@ void MAPPER_CheckEvent(SDL_Event * event), MAPPER_CheckKeyboardLayout(), MAPPER_
 bool isDBCSCP(), InitCodePage();
 
 SDL_Block sdl;
+#if defined(C_SDL2)
+int GFX_GetCurrentDisplay(void);
+#endif
 Bitu frames = 0;
 unsigned int page=0;
 unsigned int hostkeyalt=0;
@@ -1860,8 +1863,16 @@ SDL_Window* GFX_SetSDLWindowMode(uint16_t width, uint16_t height, SCREEN_TYPES s
         int saved_y = SDL_WINDOWPOS_UNDEFINED;
         uint32_t saved_flags = 0;
 
+        /* A new window has to appear on the same display as the one it replaces.
+         * Creating it elsewhere and then moving it shows on X11 as a flash on the
+         * other monitor. */
+        const bool recreate = sdl.window != NULL;
+        int display = sdl.displayNumber ? sdl.displayNumber-1 : 0;
+
         lastType = screenType;
         if (sdl.window) {
+            const int current = SDL_GetWindowDisplayIndex(sdl.window);
+            if (current >= 0) display = current;
             saved_flags = SDL_GetWindowFlags(sdl.window);
             if(!(saved_flags & SDL_WINDOW_FULLSCREEN)) {
                 SDL_GetWindowPosition(sdl.window, &saved_x, &saved_y);
@@ -1869,9 +1880,18 @@ SDL_Window* GFX_SetSDLWindowMode(uint16_t width, uint16_t height, SCREEN_TYPES s
             SDL_DestroyWindow(sdl.window);
         }
 
-        sdl.window = SDL_CreateWindow("",
-                                      SDL_WINDOWPOS_UNDEFINED_DISPLAY(sdl.displayNumber?sdl.displayNumber-1:0),
-                                      SDL_WINDOWPOS_UNDEFINED_DISPLAY(sdl.displayNumber?sdl.displayNumber-1:0),
+        int create_x = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display);
+        int create_y = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display);
+        if (recreate) {
+            if (posx >= 0 && posy >= 0 && saved_x != SDL_WINDOWPOS_UNDEFINED && saved_y != SDL_WINDOWPOS_UNDEFINED) {
+                create_x = saved_x;
+                create_y = saved_y;
+            }
+            else
+                create_x = create_y = SDL_WINDOWPOS_CENTERED_DISPLAY(display);
+        }
+
+        sdl.window = SDL_CreateWindow("", create_x, create_y,
                                       width, height,
                                       (GFX_IsFullscreen() ? (sdl.desktop.full.display_res ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN) : 0)
                                       | ((screenType == SCREEN_OPENGL) ? SDL_WINDOW_OPENGL : 0) | (maximize && !TTF_using()? SDL_WINDOW_MAXIMIZED : 0)
@@ -1883,7 +1903,7 @@ SDL_Window* GFX_SetSDLWindowMode(uint16_t width, uint16_t height, SCREEN_TYPES s
                 SDL_MaximizeWindow(sdl.window);
             }
             else if(posx < 0 || posy < 0)
-                SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED_DISPLAY(display), SDL_WINDOWPOS_CENTERED_DISPLAY(display));
             else if(saved_x != SDL_WINDOWPOS_UNDEFINED && saved_y != SDL_WINDOWPOS_UNDEFINED &&
                 !(saved_flags & SDL_WINDOW_MAXIMIZED)) {
                 SDL_SetWindowPosition(sdl.window, saved_x, saved_y); // restore position.
@@ -1932,11 +1952,19 @@ SDL_Window* GFX_SetSDLWindowMode(uint16_t width, uint16_t height, SCREEN_TYPES s
 	}
 #endif
 
-        displayMode.w = width;
-        displayMode.h = height;
-        SDL_SetWindowDisplayMode(sdl.window, &displayMode);
-
-        SDL_SetWindowFullscreen(sdl.window, flags);
+        /* Only call SDL if there is something to change. With sdl2-compat (SDL2 on top
+         * of SDL3), setting a display mode or requesting fullscreen again on a window
+         * which already is fullscreen targets the display of the window position.
+         * Wayland does not report that position, so the window can move to another
+         * monitor. A display mode only matters for exclusive fullscreen anyway. */
+        if (flags == SDL_WINDOW_FULLSCREEN) {
+            displayMode.w = width;
+            displayMode.h = height;
+            SDL_SetWindowDisplayMode(sdl.window, &displayMode);
+            SDL_SetWindowFullscreen(sdl.window, flags);
+        } else if ((SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != SDL_WINDOW_FULLSCREEN_DESKTOP) {
+            SDL_SetWindowFullscreen(sdl.window, flags);
+        }
     } else {
         SDL_SetWindowFullscreen(sdl.window, 0);
 
@@ -2345,8 +2373,10 @@ Bitu GFX_SetSize(Bitu width, Bitu height, Bitu flags, double scalex, double scal
 
 #if defined(C_SDL2)
     if (diff && posx < 0 && posy < 0 && !(posx == -2 && posy == -2)) {
-        if (sdl.displayNumber==0)
-            SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        if (sdl.displayNumber==0) {
+            const int display = GFX_GetCurrentDisplay();
+            SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED_DISPLAY(display), SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        }
         else {
             int bx = 0, by = 0;
             int displays = SDL_GetNumVideoDisplays();
@@ -2956,8 +2986,13 @@ void modeSwitched(bool full) {
     if ((full && !locked) || (!full && locked)) GFX_CaptureMouse();
 }
 
+int GFX_GetCurrentDisplay(void);
+
 void GFX_SwitchFullScreen(void)
 {
+#if defined(USE_TTF) && defined(C_SDL2)
+    const int display = GFX_GetCurrentDisplay(); /* before the window changes */
+#endif
 #if defined(USE_TTF)
 #if DOSBOXMENU_TYPE == DOSBOXMENU_HMENU
     if (ttf.fullScrn && ttf.inUse && !control->opt_nomenu && static_cast<Section_prop *>(control->GetSection("sdl"))->Get_bool("showmenu")) {
@@ -2978,32 +3013,12 @@ void GFX_SwitchFullScreen(void)
             if (lastmenu) DOSBox_SetMenu();
 #endif
 #if defined(C_SDL2)
-            if (posx >= 0 && posy >= 0)
+            if (SDL_GetWindowFlags(sdl.window) & SDL_WINDOW_MAXIMIZED)
+                ; /* the window manager places maximized windows */
+            else if (posx >= 0 && posy >= 0)
                 SDL_SetWindowPosition(sdl.window, posx, posy);
-            else if (sdl.displayNumber==0 && !(posx == -2 && posy == -2))
-                SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-            else if (posx != -2 || posy != -2) {
-                int bx = 0, by = 0;
-                int displays = SDL_GetNumVideoDisplays();
-                SDL_Rect bound;
-                for( int i = 1; i <= displays; i++ ) {
-                    bound = SDL_Rect();
-                    SDL_GetDisplayBounds(i-1, &bound);
-                    if (i == sdl.displayNumber) {
-                        bx = bound.x;
-                        by = bound.y;
-                        break;
-                    }
-                }
-                SDL_DisplayMode dm;
-                if (SDL_GetDesktopDisplayMode(sdl.displayNumber?sdl.displayNumber-1:0,&dm) == 0) {
-                    bx += (dm.w - sdl.draw.width - sdl.clip.x)/2;
-                    by += (dm.h - sdl.draw.height - sdl.clip.y)/2;
-                }
-                SDL_SetWindowPosition(sdl.window, bx, by);
-            }
-            else if(posx == -2 && posy == -2)
-                SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+            else
+                SDL_SetWindowPosition(sdl.window, SDL_WINDOWPOS_CENTERED_DISPLAY(display), SDL_WINDOWPOS_CENTERED_DISPLAY(display));
 #endif
             resetreq = true;
             GFX_ResetScreen();
@@ -5936,6 +5951,10 @@ bool gfx_in_mapper = false;
 #endif
 
 
+#if defined(USE_TTF) && defined(C_SDL2)
+void TTF_FitToWindow(void);
+#endif
+
 void GFX_Events() {
     CheckMapperKeyboardLayout();
 #if defined(C_SDL2) /* SDL 2.x---------------------------------- */
@@ -6085,6 +6104,11 @@ void GFX_Events() {
             break;
 #endif
         case SDL_WINDOWEVENT:
+#if defined(USE_TTF)
+            if (TTF_using() && (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                event.window.event == SDL_WINDOWEVENT_MAXIMIZED || event.window.event == SDL_WINDOWEVENT_RESTORED))
+                TTF_FitToWindow();
+#endif
             switch (event.window.event) {
             case SDL_WINDOWEVENT_MOVED:
 #if defined(USE_TTF)
@@ -8182,13 +8206,22 @@ void GetDrawWidthHeight(unsigned int *pdrawWidth, unsigned int *pdrawHeight) {
     *pdrawHeight = sdl.draw.height;
 }
 
+#if defined(C_SDL2)
+/* The display the window is on now. The "display" setting only decides where it starts. */
+int GFX_GetCurrentDisplay(void) {
+    int display = sdl.window ? SDL_GetWindowDisplayIndex(sdl.window) : -1;
+    if (display < 0) display = sdl.displayNumber ? sdl.displayNumber-1 : 0;
+    return display;
+}
+#endif
+
 void GetMaxWidthHeight(unsigned int *pmaxWidth, unsigned int *pmaxHeight) {
     unsigned int maxWidth = sdl.desktop.full.width;
     unsigned int maxHeight = sdl.desktop.full.height;
 
 #if defined(C_SDL2)
     SDL_DisplayMode dm;
-    if (SDL_GetDesktopDisplayMode(sdl.displayNumber?sdl.displayNumber-1:0,&dm) == 0) {
+    if (SDL_GetDesktopDisplayMode(GFX_GetCurrentDisplay(),&dm) == 0) {
         maxWidth = dm.w;
         maxHeight = dm.h;
     }
